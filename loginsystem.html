@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Secure Login System</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 520px;
+      margin: 48px auto;
+      padding: 0 16px;
+      background: #f6f7f9;
+      color: #18181b;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid #e4e4e7;
+      border-radius: 10px;
+      padding: 20px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    }
+    label {
+      display: block;
+      font-size: 14px;
+      margin-bottom: 12px;
+      font-weight: 500;
+    }
+    input {
+      display: block;
+      width: 100%;
+      padding: 9px 10px;
+      margin-top: 6px;
+      border: 1px solid #d4d4d8;
+      border-radius: 6px;
+      font-size: 14px;
+      box-sizing: border-box;
+    }
+    button {
+      padding: 9px 14px;
+      border: none;
+      border-radius: 6px;
+      background: #18181b;
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+      margin-right: 8px;
+      margin-top: 4px;
+    }
+    button.secondary {
+      background: #e4e4e7;
+      color: #18181b;
+    }
+    .hidden { display: none; }
+    .msg {
+      padding: 10px 12px;
+      border-radius: 6px;
+      background: #f4f4f5;
+      font-size: 14px;
+      margin-top: 12px;
+    }
+    code {
+      background: #f4f4f5;
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <h2>Secure Login System</h2>
+
+  <div id="auth-box" class="card">
+    <label>
+      Email
+      <input id="email" type="email" placeholder="you@example.com" />
+    </label>
+    <label>
+      Password (at least 8 characters)
+      <input id="password" type="password" placeholder="••••••••" />
+    </label>
+    <button onclick="handleRegister()">Register</button>
+    <button class="secondary" onclick="handleLogin()">Login</button>
+
+    <div id="login-2fa-box" class="hidden" style="margin-top: 16px; border-top: 1px solid #eee; padding-top: 14px;">
+      <label>
+        Enter 6-digit 2FA Code
+        <input id="login-2fa-input" type="text" maxlength="6" placeholder="123456" />
+      </label>
+      <button onclick="handleVerify2FA()">Verify &amp; Sign In</button>
+    </div>
+  </div>
+
+  <div id="session-box" class="card hidden">
+    <p><strong>Session Active</strong></p>
+    <p>User: <code id="session-email"></code></p>
+    <p>2FA Status: <strong id="session-2fa-status">Off</strong></p>
+    <button onclick="handleSetup2FA()">Enable / Reset 2FA</button>
+    <button class="secondary" onclick="handleLogout()">Logout</button>
+
+    <div id="setup-2fa-box" class="hidden" style="margin-top: 16px; border-top: 1px solid #eee; padding-top: 14px;">
+      <p>Your simulated authenticator secret key:</p>
+      <p><code id="generated-secret"></code></p>
+      <p style="font-size: 13px; color: #52525b;">
+        Demo 2FA rule: enter the current 6-digit code shown below to activate 2FA:<br />
+        Live Demo Code: <strong id="live-demo-code">------</strong>
+      </p>
+      <label>
+        Confirm 6-digit code
+        <input id="enable-2fa-input" type="text" maxlength="6" placeholder="123456" />
+      </label>
+      <button onclick="handleConfirm2FA()">Confirm 2FA</button>
+    </div>
+  </div>
+
+  <div id="status" class="msg">Ready. Register a new account or log in.</div>
+
+  <script>
+    const users = new Map();
+    let currentSession = null;
+    let pending2FAEmail = null;
+
+    const statusEl = document.getElementById("status");
+    const showStatus = (text) => { statusEl.textContent = text; };
+
+    function validateInput(email, password) {
+      const cleanEmail = (email || "").trim().toLowerCase();
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (!emailRegex.test(cleanEmail)) {
+        return { error: "Please enter a valid email address." };
+      }
+      if (!password || password.length < 8) {
+        return { error: "Password must be at least 8 characters long." };
+      }
+      return { value: { email: cleanEmail, password } };
+    }
+
+    async function hashPassword(password, saltHex = null) {
+      const enc = new TextEncoder();
+      const salt = saltHex
+        ? hexToBytes(saltHex)
+        : crypto.getRandomValues(new Uint8Array(16));
+
+      const keyMaterial = await crypto.subtle.importKey(
+        "raw",
+        enc.encode(password),
+        "PBKDF2",
+        false,
+        ["deriveBits"]
+      );
+
+      const derivedBits = await crypto.subtle.deriveBits(
+        { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+        keyMaterial,
+        256
+      );
+
+      return {
+        saltHex: bytesToHex(salt),
+        hashHex: bytesToHex(new Uint8Array(derivedBits)),
+      };
+    }
+
+    function bytesToHex(bytes) {
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    function hexToBytes(hex) {
+      const arr = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < arr.length; i++) {
+        arr[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      }
+      return arr;
+    }
+
+    async function getCurrent6DigitCode(secret) {
+      const windowSlice = Math.floor(Date.now() / 30000);
+      const data = new TextEncoder().encode(`${secret}:${windowSlice}`);
+      const digest = await crypto.subtle.digest("SHA-256", data);
+      const bytes = new Uint8Array(digest);
+      const num = ((bytes[0] << 16) | (bytes[1] << 8) | bytes[2]) % 1000000;
+      return String(num).padStart(6, "0");
+    }
+
+    function renderUI() {
+      const authBox = document.getElementById("auth-box");
+      const sessionBox = document.getElementById("session-box");
+
+      if (currentSession) {
+        authBox.classList.add("hidden");
+        sessionBox.classList.remove("hidden");
+        const user = users.get(currentSession.email);
+        document.getElementById("session-email").textContent = currentSession.email;
+        document.getElementById("session-2fa-status").textContent =
+          user && user.twoFAEnabled ? "Enabled" : "Disabled";
+      } else {
+        authBox.classList.remove("hidden");
+        sessionBox.classList.add("hidden");
+        document.getElementById("setup-2fa-box").classList.add("hidden");
+      }
+    }
+
+    async function handleRegister() {
+      const emailInput = document.getElementById("email").value;
+      const passwordInput = document.getElementById("password").value;
+      const { error, value } = validateInput(emailInput, passwordInput);
+      if (error) return showStatus(error);
+
+      if (users.has(value.email)) {
+        return showStatus("That email is already registered. Try logging in.");
+      }
+
+      const hashed = await hashPassword(value.password);
+      users.set(value.email, {
+        email: value.email,
+        saltHex: hashed.saltHex,
+        hashHex: hashed.hashHex,
+        twoFAEnabled: false,
+        twoFASecret: null,
+      });
+
+      showStatus(`Registered ${value.email} with a salted hash. You can log in now.`);
+    }
+
+    async function handleLogin() {
+      const emailInput = document.getElementById("email").value;
+      const passwordInput = document.getElementById("password").value;
+      const { error, value } = validateInput(emailInput, passwordInput);
+      if (error) return showStatus(error);
+
+      const user = users.get(value.email);
+      if (!user) {
+        return showStatus("Invalid email or password.");
+      }
+
+      const check = await hashPassword(value.password, user.saltHex);
+      if (check.hashHex !== user.hashHex) {
+        return showStatus("Invalid email or password.");
+      }
+
+      if (user.twoFAEnabled && user.twoFASecret) {
+        pending2FAEmail = user.email;
+        const expectedCode = await getCurrent6DigitCode(user.twoFASecret);
+        document.getElementById("login-2fa-box").classList.remove("hidden");
+        showStatus(`2FA required. (Demo code for testing: ${expectedCode})`);
+        return;
+      }
+
+      currentSession = {
+        sessionId: crypto.randomUUID(),
+        email: user.email,
+      };
+      document.getElementById("login-2fa-box").classList.add("hidden");
+      showStatus(`Logged in as ${user.email}.`);
+      renderUI();
+    }
+
+    async function handleVerify2FA() {
+      const code = (document.getElementById("login-2fa-input").value || "").trim();
+      const user = pending2FAEmail ? users.get(pending2FAEmail) : null;
+      if (!user || !user.twoFASecret) {
+        return showStatus("No pending 2FA login found.");
+      }
+
+      const expectedCode = await getCurrent6DigitCode(user.twoFASecret);
+      if (code !== expectedCode) {
+        return showStatus(`Invalid 2FA code. Current demo code: ${expectedCode}`);
+      }
+
+      currentSession = {
+        sessionId: crypto.randomUUID(),
+        email: user.email,
+      };
+      pending2FAEmail = null;
+      document.getElementById("login-2fa-input").value = "";
+      document.getElementById("login-2fa-box").classList.add("hidden");
+      showStatus(`2FA verified. Logged in as ${user.email}.`);
+      renderUI();
+    }
+
+    async function handleSetup2FA() {
+      if (!currentSession) return;
+      const user = users.get(currentSession.email);
+      const secret = bytesToHex(crypto.getRandomValues(new Uint8Array(10))).toUpperCase();
+      user.twoFASecret = secret;
+
+      const liveCode = await getCurrent6DigitCode(secret);
+      document.getElementById("generated-secret").textContent = secret;
+      document.getElementById("live-demo-code").textContent = liveCode;
+      document.getElementById("setup-2fa-box").classList.remove("hidden");
+      showStatus("2FA secret generated. Enter the 6-digit code to enable it.");
+    }
+
+    async function handleConfirm2FA() {
+      if (!currentSession) return;
+      const user = users.get(currentSession.email);
+      const code = (document.getElementById("enable-2fa-input").value || "").trim();
+      const expectedCode = await getCurrent6DigitCode(user.twoFASecret);
+
+      if (code !== expectedCode) {
+        return showStatus(`Code mismatch. Current demo code: ${expectedCode}`);
+      }
+
+      user.twoFAEnabled = true;
+      document.getElementById("enable-2fa-input").value = "";
+      document.getElementById("setup-2fa-box").classList.add("hidden");
+      showStatus("2FA is now enabled for your account.");
+      renderUI();
+    }
+
+    function handleLogout() {
+      currentSession = null;
+      pending2FAEmail = null;
+      showStatus("Session cleared. Logged out.");
+      renderUI();
+    }
+  </script>
+</body>
+</html>
